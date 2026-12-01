@@ -1304,6 +1304,164 @@ podman_info() {
 	fi
 }
 
+# Redact secret values in RKE2/K3s configuration and logs: YAML "key: value",
+# TOML key = value, command line flags and K3s/RKE2 join tokens
+k8s_redact() {
+	sed -E \
+	 -e 's/^([[:space:]-]*"?[[:alnum:]_.-]*(token|secret|password|passwd|access-key|secret-key|identitytoken)[[:alnum:]_.-]*"?[[:space:]]*:)[[:space:]]*[^[:space:]].*$/\1 *REMOVED BY SUPPORTCONFIG*/I' \
+	 -e 's/^([[:space:]-]*"?auth"?[[:space:]]*:)[[:space:]]*[^[:space:]{].*$/\1 *REMOVED BY SUPPORTCONFIG*/I' \
+	 -e 's/^([[:space:]]*"?[[:alnum:]_.-]*(token|secret|password|passwd|auth|identitytoken)[[:alnum:]_.-]*"?[[:space:]]*=)[[:space:]]*.*$/\1 "*REMOVED BY SUPPORTCONFIG*"/I' \
+	 -e 's/(--(token|agent-token|etcd-s3-access-key|etcd-s3-secret-key|etcd-s3-session-token)[= ])[^[:space:]"]+/\1*REMOVED*/g' \
+	 -e 's/K10[0-9a-f]{64}::[^[:space:]"'"'"']*/*REMOVED TOKEN*/g' \
+	 -e 's/(pod-impersonation\.cattle\.io\/token[^[:space:]]*)[[:space:]]+[^[:space:]]+/\1 *REMOVED*/g'
+}
+
+kubernetes_info() {
+	printlog "Kubernetes..."
+	(( $OPTION_KUBERNETES )) || { echolog Excluded; return 1; }
+	local DIST='' D CFG DATA ROLE ETCD SOCK MAIN BIN CRICTL KUBECTL F V C U
+	local T="timeout -k 5 30"
+	for D in rke2 k3s; do
+		if [[ -d /var/lib/rancher/$D || -d /etc/rancher/$D ]]; then DIST=$D; break; fi
+	done
+	[[ -n $DIST ]] || { echolog Skipped; return 0; }
+	OF=kubernetes.txt
+	addHeaderFile $OF
+	CFG=/etc/rancher/$DIST
+	DATA=/var/lib/rancher/$DIST
+	# last data-dir wins; Rancher writes config.yaml.d/50-rancher.yaml
+	for F in $CFG/config.yaml $CFG/config.yaml.d/*.yaml; do
+		[[ -f $F ]] || continue
+		V=$(sed -n 's/^"\{0,1\}data-dir"\{0,1\}:[[:space:]]*"\{0,1\}\([^",]*\)"\{0,1\},\{0,1\}[[:space:]]*$/\1/p' $F | tail -1)
+		[[ -n $V ]] && DATA=$V
+	done
+	ROLE=agent; [[ -d $DATA/server ]] && ROLE=server
+	ETCD=no; [[ -d $DATA/server/db/etcd ]] && ETCD=yes
+	SOCK=/run/k3s/containerd/containerd.sock
+	if [[ $DIST == rke2 ]]; then
+		BIN=$DATA/bin
+		MAIN=$(command -v rke2 || echo /usr/local/bin/rke2)
+		CRICTL="$BIN/crictl --runtime-endpoint unix://$SOCK --timeout 10s"
+		KUBECTL="$BIN/kubectl --kubeconfig $CFG/rke2.yaml --request-timeout=10s"
+	else
+		MAIN=$(command -v k3s || echo /usr/local/bin/k3s)
+		CRICTL="$MAIN crictl --runtime-endpoint unix://$SOCK --timeout 10s"
+		KUBECTL="$MAIN kubectl --request-timeout=10s"
+	fi
+	log_entry $OF note "Detected: $DIST role=$ROLE embedded_etcd=$ETCD data-dir=$DATA"
+
+	# versions and install method
+	log_cmd $OF "$T $MAIN --version"
+	if [[ $DIST == rke2 ]]; then
+		for F in crictl containerd runc ctr; do [[ -x $BIN/$F ]] && log_cmd $OF "$T $BIN/$F --version"; done
+	fi
+	log_cmd $OF "$RPM_BIN -qf $MAIN 2>/dev/null || echo 'not owned by an RPM (tarball install)'"
+	for F in rke2-common rke2-selinux k3s-selinux; do $RPM_BIN -q $F &>/dev/null && rpm_verify $OF $F; done
+
+	# services
+	for U in $(systemctl list-unit-files --no-legend rke2-server.service rke2-agent.service k3s.service k3s-agent.service rancher-system-agent.service 2>/dev/null | awk '{print $1}'); do
+		log_cmd $OF "systemctl status --no-pager --lines=0 $U"
+		echo "#==[ journalctl --boot=0 -u $U (last 5000 lines) ]=====" >> $LOG/kubernetes-journal.txt
+		$T journalctl --boot=0 --no-pager --output=short-iso -n 5000 -u $U 2>&1 | k8s_redact >> $LOG/kubernetes-journal.txt
+	done
+
+	# configuration, secret values removed
+	log_cmd $OF "ls -laR $CFG"
+	for F in $CFG/config.yaml $CFG/config.yaml.d/*.yaml $CFG/registries.yaml \
+	         $DATA/agent/pod-manifests/*.yaml \
+	         $DATA/agent/etc/containerd/config.toml $DATA/agent/etc/containerd/config*.toml.tmpl \
+	         $DATA/agent/etc/containerd/certs.d/*/hosts.toml; do
+		[[ -f $F ]] || continue
+		log_entry $OF conf "$F (secrets removed)"
+		k8s_redact < $F >> $LOG/$OF
+	done
+	for F in /etc/sysconfig/$DIST-* /etc/default/$DIST-* /usr/local/lib/systemd/system/$DIST-*.env /etc/systemd/system/k3s*.service.env; do
+		[[ -f $F ]] || continue
+		log_entry $OF conf "$F (values removed)"
+		sed -E 's/=.*/=*REMOVED*/' $F >> $LOG/$OF
+	done
+	[[ -d $DATA/server/manifests ]] && log_cmd $OF "ls -la $DATA/server/manifests"
+
+	# container runtime and kubelet
+	if [[ -S $SOCK ]]; then
+		for C in version info "ps -a" pods images imagefsinfo "stats -a"; do
+			log_entry $OF command "crictl $C"
+			$T $CRICTL $C 2>&1 | k8s_redact >> $LOG/$OF
+		done
+	else
+		log_entry $OF note "containerd socket $SOCK not present"
+	fi
+	[[ -f $DATA/agent/containerd/containerd.log ]] && tail -n 5000 $DATA/agent/containerd/containerd.log | k8s_redact > $LOG/kubernetes-containerd.txt
+	[[ -f $DATA/agent/logs/kubelet.log ]] && tail -n 5000 $DATA/agent/logs/kubelet.log | k8s_redact > $LOG/kubernetes-kubelet.txt
+	log_cmd $OF "$T curl -s --max-time 5 http://127.0.0.1:10248/healthz; echo"
+
+	# node-local API on servers
+	if [[ $ROLE == server ]]; then
+		log_cmd $OF "$T $KUBECTL get --raw='/readyz?verbose'"
+		log_cmd $OF "$T $KUBECTL get nodes -o wide"
+		log_cmd $OF "$T $KUBECTL get pods -A -o wide"
+	fi
+
+	# embedded etcd: the client port 2379 is gRPC only, health is on the metrics port 2381
+	if [[ $ETCD == yes ]]; then
+		log_cmd $OF "$T curl -s --max-time 10 http://127.0.0.1:2381/health; echo"
+		log_cmd $OF "$T curl -s --max-time 10 http://127.0.0.1:2381/metrics | grep -E '^etcd_(server_has_leader|server_is_leader|server_leader_changes_seen_total|server_proposals_failed_total|mvcc_db_total_size_in_bytes|mvcc_db_total_size_in_use_in_bytes|disk_wal_fsync_duration_seconds_(sum|count)) '"
+		# RKE2 runs etcd as a static pod with etcdctl; K3s embeds etcd and has no etcdctl
+		C=$($T $CRICTL ps --name etcd -q 2>/dev/null | head -1)
+		if [[ -n $C ]]; then
+			D=/var/lib/rancher/$DIST/server/tls/etcd
+			for V in "member list -w table" "endpoint status -w table" "endpoint health" "alarm list"; do
+				log_cmd $OF "$T $CRICTL exec $C etcdctl --cert $D/server-client.crt --key $D/server-client.key --cacert $D/server-ca.crt $V"
+			done
+		fi
+		log_cmd $OF "du -sh $DATA/server/db/etcd"
+		log_cmd $OF "ls -la $DATA/server/db/snapshots"
+	fi
+
+	# certificates
+	if ! log_cmd $OF "$T $MAIN certificate check --output table"; then
+		for F in $DATA/server/tls/*.crt $DATA/server/tls/etcd/*.crt $DATA/agent/*.crt; do
+			[[ -f $F ]] && log_cmd $OF "openssl x509 -noout -subject -enddate -in $F"
+		done
+	fi
+
+	# CNI and host prerequisites; iptables, nft and ip output are in network.txt
+	for F in /etc/cni/net.d/* $DATA/agent/etc/cni/net.d/*; do
+		[[ -f $F && $F != *kubeconfig* ]] || continue
+		log_entry $OF conf "$F (secrets removed)"
+		k8s_redact < $F >> $LOG/$OF
+	done
+	[[ -f /run/flannel/subnet.env ]] && conf_files $OF /run/flannel/subnet.env
+	log_cmd $OF "ip -d link show type vxlan"
+	log_cmd $OF "$T curl -s --max-time 5 http://127.0.0.1:10249/proxyMode; echo"
+	log_cmd $OF "systemctl is-active firewalld iscsid multipathd"
+	log_cmd $OF "for m in br_netfilter overlay iscsi_tcp nvme_tcp dm_crypt nfs; do printf '%s: ' \$m; modinfo -n \$m 2>/dev/null || echo MISSING; done"
+	[[ -d /var/lib/longhorn ]] && log_cmd $OF "df -h /var/lib/longhorn"
+
+	# control plane static pod logs (RKE2)
+	for D in /var/log/pods/kube-system_etcd-* /var/log/pods/kube-system_kube-apiserver-* /var/log/pods/kube-system_kube-controller-manager-* /var/log/pods/kube-system_kube-scheduler-* /var/log/pods/kube-system_kube-proxy-*; do
+		F=$(ls -t $D/*/*.log 2>/dev/null | head -1)
+		[[ -n $F ]] || continue
+		echo "#==[ tail -n 1000 $F ]=====" >> $LOG/kubernetes-staticpods.txt
+		tail -n 1000 $F | k8s_redact >> $LOG/kubernetes-staticpods.txt
+	done
+
+	# remove literal token values that the patterns above may have missed
+	{
+		for F in $DATA/server/token $DATA/server/agent-token $DATA/server/node-token; do
+			[[ -s $F ]] || continue
+			V=$(cat $F); echo "$V"; echo "${V##*:}"
+		done
+		for F in $CFG/config.yaml $CFG/config.yaml.d/*.yaml $CFG/registries.yaml; do
+			[[ -f $F ]] && sed -n -E 's/^[[:space:]-]*"?[[:alnum:]_.-]*(token|password|secret-key|access-key|identitytoken)"?[[:space:]]*:[[:space:]]*"?([^",[:space:]]+)"?.*$/\2/Ip' $F
+		done
+	} | awk 'length($0) >= 6' | sort -u | while IFS= read -r V; do
+		V=$(printf '%s' "$V" | sed -e 's/[]\/$*.^&[]/\\&/g')
+		sed -i "s/$V/*REMOVED SECRET*/g" $LOG/kubernetes*.txt 2>/dev/null
+	done
+	echolog Done
+}
+
 cron_info() {
 	printlog "CRON..."
 	test $OPTION_CRON -eq 0 && { echolog Excluded; return 1; }
@@ -4480,6 +4638,7 @@ if (( $USE_SAVED_LOGS_ONLY != 1 )); then
 	systemd_info
 	docker_info
 	podman_info
+	kubernetes_info
 	(( SLES_VER < 160 )) && cron_info
 	dbus_info
 	udev_info
