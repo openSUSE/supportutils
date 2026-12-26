@@ -680,6 +680,25 @@ log_cmd() {
 	_log_cmd "$@" >> $LOGFILE
 }
 
+# Input: iscsi mode (discovery, iface, host, or session)
+# Use the highest supported information level for each iscsiadm mode.
+iscsi_mode_info() {
+	local MODE=$1
+	local INFO_LEVEL=1
+	case "$MODE" in
+	discovery|host|session)
+		INFO_LEVEL=3
+		;;
+	iface)
+		;;
+	*)
+		return 1
+		;;
+	esac
+	log_cmd "$OF" "iscsiadm -m $MODE"
+	log_cmd "$OF" "iscsiadm -m $MODE -P $INFO_LEVEL"
+}
+
 # Input: logfilename command
 # Returns: 1 - command not found or not executable
 #		  2 - command returned an error

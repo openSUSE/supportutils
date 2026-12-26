@@ -2255,8 +2255,7 @@ iscsi_info() {
 		conf_files $OF "/etc/iscsi/initiatorname.iscsi /etc/iscsi/iscsid.conf"
 		for MODE in discovery iface host session
 		do
-			log_cmd $OF "iscsiadm -m $MODE"
-			log_cmd $OF "iscsiadm -m $MODE -P 1"
+			iscsi_mode_info "$MODE"
 		done
 		log_cmd $OF 'iscsiadm -m fw'
 		if log_cmd $OF 'iscsiadm -m node'
